@@ -1,0 +1,1821 @@
+getgenv().dhsSettings = {
+    ["AltFpsCap"] = 10,
+    
+    -- Whitelist system: If enabled, the script will automatically kick you if a player who is not on the 'ids' list joins the server. Useful for pirvate servers to avoid getting banned in public servers if game updates.
+    ["whitelist"] = {
+        ["enabled"] = true,
+        ["ids"] = {
+        2989330093,
+        2989347635,
+        2989345713,
+        2878218253,
+        2988248173,
+        2988240227,
+        2988186767,
+        3012632420,
+        2989350182,
+        2988193413,
+        2989327947,
+        8244254368,
+        237153009,
+        237007450,
+        237154797,
+        8293141652,
+        8293158112,
+        8293139813,
+        386595595,
+        8293170606,
+        8179520117,
+        },
+    }
+}
+
+
+
+
+if getgenv().DHSExecuted == true then error("[DHS] Script is already executed") end
+getgenv().DHSExecuted = true
+
+print("DHS ran")
+
+
+
+--[[ ALT SYNC CONFIG ]]--
+local ALT_SYNC_ENABLED = true  -- Set to false to disable multi-alt ATM assignment
+local ALT_SYNC_SERVER_URL = "http://193.31.31.60:25015"  -- Backend server URL
+
+-- setting up functions for testing when not obfuscated
+if not LPH_OBFUSCATED then  -- set these if not obfuscated so your script can run without obfuscation for when you are testing
+    LPH_JIT = function(...) return (...) end; -- (mostly normal obfuscation with some performance gains)  - Fast
+    LPH_JIT_MAX = function(...) return (...) end; -- (still obfuscated, but more optimized) - Faster
+    LPH_NO_VIRTUALIZE = function(...) return (...) end; -- (no virtualization) - Fastest
+    script_key = "FSvjTYQSigYyQrFYpsQsQCcAfxzrhPHU";
+end
+
+local REQUIRED_CHAR_PARTS = {
+    ["Humanoid"] = true,
+    ["HumanoidRootPart"] = true,
+    ["UpperTorso"] = true,
+    ["LowerTorso"] = true,
+    ["Head"] = true,
+}
+
+local function isCharacterLoaded(player)
+    if player.Character then
+        for partName, _ in pairs(REQUIRED_CHAR_PARTS) do
+            if not player.Character:FindFirstChild(partName) then
+                return false
+            end
+        end
+        return true
+    else
+        return false
+    end
+end
+
+
+
+-- Services
+local Players = game:GetService("Players")
+local PLAYER = Players.LocalPlayer
+
+while not isCharacterLoaded(PLAYER) do
+    task.wait(0.1)
+end
+
+-- Wait for critical player data to be ready (no timeout - wait forever)
+local dataFolder = PLAYER:WaitForChild("DataFolder")
+local currency = dataFolder:WaitForChild("Currency")
+local bodyEffects = PLAYER.Character:WaitForChild("BodyEffects")
+
+task.wait(2)  -- Extra safety delay for game to fully initialize
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+
+-- Variables
+local MAIN_EVENT = ReplicatedStorage:WaitForChild("MainEvent")
+local SHOP = workspace.Ignored.Shop
+local ATMS = workspace.Cashiers
+local CASH_DROP = workspace.Ignored.Drop
+
+
+
+
+
+
+if getgenv().dhsSettings.whitelist.enabled then
+    task.spawn(function()
+        local Players = game:GetService("Players")
+        local localPlayer = Players.LocalPlayer
+
+        local function checkPlayers()
+            for _, player in ipairs(Players:GetPlayers()) do
+                local isWhitelisted = false
+                for _, whitelistedId in ipairs(getgenv().dhsSettings.whitelist.ids) do
+                    if player.UserId == whitelistedId then
+                        isWhitelisted = true
+                        break
+                    end
+                end
+                if not isWhitelisted then
+                    local kickMessage = string.format("'%s' (%d) is not whitelisted. Kicking self.", player.Name, player.UserId)
+                    localPlayer:Kick(kickMessage)
+                    break
+                end
+            end
+        end
+
+        -- Initial check for players already in the server
+        checkPlayers()
+
+        -- Check when a new player joins
+        Players.PlayerAdded:Connect(checkPlayers)
+    end)
+end
+
+
+
+
+
+
+
+local GC = getconnections or get_signal_cons
+if GC then
+    for i,v in pairs(GC(Players.LocalPlayer.Idled)) do
+        if v["Disable"] then
+            v["Disable"](v)
+        elseif v["Disconnect"] then
+            v["Disconnect"](v)
+        end
+    end
+end
+
+--- Precise wait function that isn't affected by FPS cap
+local function wait_precise(duration)
+    local start = tick()
+    while tick() - start < duration do
+        task.wait()  -- Yield to prevent freezing
+    end
+end
+
+-- Main farm control table
+local Farm = {
+    MasterSwitch = true,
+    CurrentTargetAtm = nil,
+    Weapon = "[LMG]",
+    Functions = {},
+    Stats = {
+        StartingCash = 0,
+        ATMsBroken = 0,
+        Status = "Starting...",
+        StartTime = 0,
+    },
+    ATMRange = {
+        Start = 1,
+        End = 27,
+        Assigned = false,
+        TotalAlts = 0  -- Track current alt count for dynamic reassignment
+    },
+    GUI = {
+        AltsCountLabel = nil,
+        ATMRangeLabel = nil,
+        StatusLabel = nil,
+        CurrentCashLabel = nil,
+        ATMsBrokenLabel = nil,
+        TimeElapsedLabel = nil,
+        CashGainedLostLabel = nil
+    }
+}
+
+-- DEV: Set to false to hide GUI while developing
+local SHOW_GUI = true
+
+--[[ Helper Functions - adapted from old.lua ]]--
+
+-- HTTP Request function (similar to bdh.lua)
+local function altSyncRequest(method, endpoint, body)
+    if not ALT_SYNC_ENABLED then
+        return nil
+    end
+
+    local success, result = pcall(function()
+        local url = ALT_SYNC_SERVER_URL .. endpoint
+        local options = {
+            Url = url,
+            Method = method,
+            Headers = {
+                ["Content-Type"] = "application/json"
+            }
+        }
+
+        if body then
+            options.Body = HttpService:JSONEncode(body)
+        end
+
+        local response = request(options)
+
+        if response.Success then
+            return HttpService:JSONDecode(response.Body)
+        else
+            warn("[ATM Farm] HTTP Error:", response.StatusCode, response.StatusMessage or "")
+            return nil
+        end
+    end)
+
+    if success then
+        return result
+    else
+        local errStr = tostring(result)
+        warn("[ATM Farm] Request failed for " .. endpoint .. ":", errStr)
+        return nil
+    end
+end
+
+-- Register with backend and get ATM range assignment
+local function requestATMAssignment()
+    if not ALT_SYNC_ENABLED then
+--         print("[ATM Farm] Alt Sync disabled - farming all ATMs")
+        return
+    end
+
+    local userId = PLAYER.UserId
+    local jobId = game.JobId
+
+    -- Register with backend
+    local registerResponse = altSyncRequest("POST", "/register", {
+        job_id = jobId,
+        user_id = userId
+    })
+
+    if not registerResponse or not registerResponse.success then
+        warn("[ATM Farm] Failed to register with backend. Farming all ATMs.")
+        return
+    end
+
+
+    -- Get ATM range assignment
+    local rangeResponse = altSyncRequest("GET", string.format("/get_atm_range?job_id=%s&user_id=%d", jobId, userId))
+
+    if not rangeResponse or not rangeResponse.success then
+        warn("[ATM Farm] Failed to get ATM range. Farming all ATMs.")
+        return
+    end
+
+    -- Store ATM range
+    Farm.ATMRange.Start = rangeResponse.atm_start
+    Farm.ATMRange.End = rangeResponse.atm_end
+    Farm.ATMRange.TotalAlts = rangeResponse.total_alts
+    Farm.ATMRange.Assigned = true
+
+    -- Update GUI labels if they exist (in case GUI was created before assignment)
+    task.spawn(function()
+        wait_precise(0.5)  -- Wait for GUI to be created
+        if Farm.GUI.AltsCountLabel then
+            Farm.GUI.AltsCountLabel.Text = "Alts Farming<br/><font size='18' color='rgb(255,150,100)'>"..rangeResponse.total_alts.."</font>"
+        else
+--             print("[ATM Farm] ⚠️ AltsCountLabel not found during initial assignment")
+        end
+        if Farm.GUI.ATMRangeLabel then
+            Farm.GUI.ATMRangeLabel.Text = "ATM Range<br/><font size='18' color='rgb(150,200,255)'>"..rangeResponse.atm_start.."-"..rangeResponse.atm_end.." ("..rangeResponse.atm_count..")</font>"
+--             print("[ATM Farm] 🔄 Initial ATM Range label: "..rangeResponse.atm_start.."-"..rangeResponse.atm_end)
+        else
+--             print("[ATM Farm] ⚠️ ATMRangeLabel not found during initial assignment")
+        end
+    end)
+
+--     print(string.format("[ATM Farm] ✅ Assigned ATMs %d-%d (%d ATMs total)",
+--         rangeResponse.atm_start,
+--         rangeResponse.atm_end,
+--         rangeResponse.atm_count))
+end
+
+-- Send heartbeat to backend and check for alt count changes
+local function sendHeartbeat()
+    if not ALT_SYNC_ENABLED then
+        return
+    end
+
+    local userId = PLAYER.UserId
+    local jobId = game.JobId
+
+    -- Send heartbeat
+    local response = altSyncRequest("POST", "/heartbeat", {
+        job_id = jobId,
+        user_id = userId
+    })
+
+    if not response or not response.success then
+        return
+    end
+
+    -- Update assignment if not assigned yet
+    if not Farm.ATMRange.Assigned and response.total_alts and response.total_alts > 0 then
+        Farm.ATMRange.TotalAlts = response.total_alts
+        Farm.ATMRange.Assigned = true
+    end
+
+    -- Always check for alt count changes
+    if response.total_alts and response.total_alts ~= Farm.ATMRange.TotalAlts then
+        local oldCount = Farm.ATMRange.TotalAlts
+        local newCount = response.total_alts
+
+--         print(string.format("[ATM Farm] ⚠️ Alt count changed: %d → %d. Requesting new ATM range...", oldCount, newCount))
+
+        -- Get new ATM range
+        local rangeResponse = altSyncRequest("GET", string.format("/get_atm_range?job_id=%s&user_id=%d", jobId, userId))
+
+        if rangeResponse and rangeResponse.success then
+            local oldRange = string.format("%d-%d", Farm.ATMRange.Start, Farm.ATMRange.End)
+            local newRange = string.format("%d-%d", rangeResponse.atm_start, rangeResponse.atm_end)
+
+            Farm.ATMRange.Start = rangeResponse.atm_start
+            Farm.ATMRange.End = rangeResponse.atm_end
+            Farm.ATMRange.TotalAlts = rangeResponse.total_alts
+
+            -- Update GUI labels
+--             print("[ATM Farm] 🔍 Checking GUI labels... AltsCountLabel exists: "..tostring(Farm.GUI.AltsCountLabel ~= nil)..", ATMRangeLabel exists: "..tostring(Farm.GUI.ATMRangeLabel ~= nil))
+
+            if Farm.GUI.AltsCountLabel then
+                Farm.GUI.AltsCountLabel.Text = "Alts Farming<br/><font size='18' color='rgb(255,150,100)'>"..rangeResponse.total_alts.."</font>"
+--                 print("[ATM Farm] 🔄 Updated Alts Farming label to: "..rangeResponse.total_alts)
+            else
+--                 print("[ATM Farm] ❌ AltsCountLabel is NIL - cannot update!")
+            end
+
+            if Farm.GUI.ATMRangeLabel then
+                Farm.GUI.ATMRangeLabel.Text = "ATM Range<br/><font size='18' color='rgb(150,200,255)'>"..rangeResponse.atm_start.."-"..rangeResponse.atm_end.." ("..rangeResponse.atm_count..")</font>"
+--                 print("[ATM Farm] 🔄 Updated ATM Range label to: "..rangeResponse.atm_start.."-"..rangeResponse.atm_end)
+            else
+--                 print("[ATM Farm] ❌ ATMRangeLabel is NIL - cannot update!")
+            end
+
+--             print(string.format("[ATM Farm] ✅ ATM range updated: %s → %s (%d ATMs)",
+--                 oldRange,
+--                 newRange,
+--                 rangeResponse.atm_count))
+        else
+--             print("[ATM Farm] ❌ Failed to get new ATM range")
+        end
+    end
+end
+
+-- UI Helper Functions
+local function addCorner(parent, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 6)
+    corner.Parent = parent
+end
+
+local function commaValue(amount)
+    local formatted = tostring(amount)
+    local k
+    while true do
+        formatted, k = string.gsub(formatted, "^(-?%d+)(%d%d%d)", '%1,%2')
+        if (k==0) then
+            break
+        end
+    end
+    return formatted
+end
+
+local function formatElapsedTime(seconds)
+    local days = math.floor(seconds / 86400)
+    local hours = math.floor((seconds % 86400) / 3600)
+    local minutes = math.floor((seconds % 3600) / 60)
+    local secs = math.floor(seconds % 60)
+
+    if days > 0 then
+        return string.format("%dd %dh %dm", days, hours, minutes)
+    elseif hours > 0 then
+        return string.format("%dh %dm %ds", hours, minutes, secs)
+    elseif minutes > 0 then
+        return string.format("%dm %ds", minutes, secs)
+    else
+        return string.format("%ds", secs)
+    end
+end
+
+
+
+-- Helper to check if player is arrested
+local function isArrested()
+    if not PLAYER.Character then return false end
+    local bodyeffects = PLAYER.Character:WaitForChild("BodyEffects")
+    return bodyeffects:WaitForChild("Cuff").Value
+end
+
+-- Helper to check if player has mask equipped
+local function hasMask()
+    local playerModel = workspace.Players:FindFirstChild(PLAYER.Name)
+    return playerModel and playerModel:FindFirstChild("In-gameMask") ~= nil
+end
+
+
+
+local function teleport(cframeLocation)
+
+    if not cframeLocation then
+        warn("[DHS Alt Teleport] FAILED - cframeLocation is nil!")
+        return
+    end
+
+    while not isCharacterLoaded(PLAYER) do
+--         print("[DHS Alt Teleport] Character not loaded, waiting...")
+        wait_precise(0.1)
+    end
+
+
+    -- Double check HumanoidRootPart exists
+    local character = PLAYER.Character
+    if not character then
+        warn("[DHS Alt Teleport] FAILED - Character is nil!")
+        return
+    end
+    local hrp = character:WaitForChild("HumanoidRootPart", 5)
+    if not hrp then
+        warn("[DHS Alt Teleport] FAILED - HumanoidRootPart not found!")
+        return
+    end
+
+
+    -- Move platform to destination FIRST, then teleport player
+    if not feetPlatform or not feetPlatform.Parent then
+        -- Recreate feetPlatform
+        feetPlatform = Instance.new("Part")
+        feetPlatform.Anchored = true
+        feetPlatform.CanCollide = true
+        feetPlatform.Position = Vector3.new(0, 0, 0)
+        feetPlatform.Size = Vector3.new(5, 0.5, 5)
+        feetPlatform.Transparency = 1
+        feetPlatform.Name = "FeetPlatform"
+
+        local floorFolder = workspace:FindFirstChild("FloorParts")
+        if floorFolder then
+            feetPlatform.Parent = floorFolder
+        else
+            feetPlatform.Parent = workspace
+        end
+    end
+
+
+    local destinationPosition = cframeLocation.Position
+    feetPlatform.Position = destinationPosition + Vector3.new(0, -3, 0)
+
+    wait_precise(0.05)
+
+    hrp.CFrame = cframeLocation
+end
+
+local function normalize(str)
+    return string.lower(str):gsub("[%[%]%-]", ""):gsub("%s+", "")
+end
+
+function Farm.Functions.FindItem(name, isAmmo)
+    local isAmmo = isAmmo or false
+    local target = normalize(name)
+
+    for _, v in pairs(SHOP:GetChildren()) do
+        if v:FindFirstChild("Head") then
+            local itemName = normalize(v.Name)
+            local itemIsAmmo = string.match(v.Name, "Ammo") ~= nil
+
+            if itemName:find(target) and itemIsAmmo == isAmmo then
+                return v
+            end
+        end
+    end
+end
+
+local SETUP_PLATFORMS = {
+    ["admin"] = {Size = Vector3.new(167, 1, 177), Position = Vector3.new(-877.755, -42.245, -584)},
+    ["bank"] = {Size = Vector3.new(80, 1, 136), Position = Vector3.new(-380.755, 18.255, -285.5)},
+    ["club"] = {Size = Vector3.new(167, 1, 177), Position = Vector3.new(-268.755, -9.495, -367.25)},
+    ["train"] = {Size = Vector3.new(171, 1, 178), Position = Vector3.new(618.995, 31.255, -83.75)},
+    ["swamp"] = {Size = Vector3.new(171, 1, 178), Position = Vector3.new(-902.755, -36.245, 301)},
+    ["vault"] = {Size = Vector3.new(36.25, 1, 53.75), Position = Vector3.new(-504.38, 19.755, -284.875)},
+    ["bankroof"] = {Size = Vector3.new(100.25, 1, 53.75), Position = Vector3.new(-473.13, 36.005, -284.875)},
+    ["basketball"] = {Size = Vector3.new(160.25, 1, 107.5), Position = Vector3.new(-933.38, 18.505, -482.5)},
+}
+
+local feetPlatform = Instance.new("Part")
+feetPlatform.Anchored = true
+feetPlatform.CanCollide = true
+feetPlatform.Position = Vector3.new(0, 0, 0)
+feetPlatform.Size = Vector3.new(5, 0.5, 5)
+feetPlatform.Transparency = 1
+
+
+-- Create platforms
+local floorPartFolder = Instance.new("Folder")
+floorPartFolder.Name = "FloorParts"
+floorPartFolder.Parent = workspace
+feetPlatform.Parent = floorPartFolder
+
+local floorPlatform = Instance.new("Part")
+floorPlatform.Name = "BigFloorPlatform"
+floorPlatform.Anchored = true
+floorPlatform.CanCollide = true
+floorPlatform.Transparency = 1
+floorPlatform.Position = Vector3.new(-30, -450, -350)
+floorPlatform.Size = Vector3.new(2047, 1, 2047)
+floorPlatform.Parent = floorPartFolder
+
+for locationName, platformInfo in pairs(SETUP_PLATFORMS) do
+    local platformPart = Instance.new("Part")
+    platformPart.Name = locationName.."Platform"
+    platformPart.Anchored = true
+    platformPart.CanCollide = true
+    platformPart.Transparency = 1
+    platformPart.Size = platformInfo.Size
+    platformPart.Position = platformInfo.Position
+    platformPart.Parent = floorPartFolder
+end
+
+
+-- Hide cash as soon as it spawns (prevents animation lag)
+local function setupCashHiding()
+    local DROP = workspace.Ignored:WaitForChild("Drop")
+
+    -- Hide existing cash
+    for _, v in pairs(DROP:GetChildren()) do
+        if v:IsA("Part") and v.Name:find("Money") then
+            task.spawn(function()
+                pcall(function()
+                    v.Transparency = 1
+                    -- Hide all existing Decals
+                    for _, child in pairs(v:GetChildren()) do
+                        if child:IsA("Decal") then
+                            pcall(function() child.Transparency = 1 end)
+                        end
+                    end
+                    local billboard = v:FindFirstChild("BillboardGui")
+                    if billboard then billboard.Enabled = false end
+                end)
+            end)
+        end
+    end
+
+    -- Hide new cash as it spawns
+    DROP.ChildAdded:Connect(function(v)
+        if not v:IsA("Part") then return end
+        if not v.Name:find("Money") then return end
+
+        task.spawn(function()
+            pcall(function()
+                -- Set transparency immediately
+                v.Transparency = 1
+
+                -- Hide Decals as they're added (instead of destroying)
+                v.ChildAdded:Connect(function(child)
+                    task.spawn(function()
+                        pcall(function()
+                            if child:IsA("Decal") then
+                                child.Transparency = 1
+                            elseif child:IsA("BillboardGui") then
+                                child.Enabled = false
+                            end
+                        end)
+                    end)
+                end)
+
+                -- Small delay to let Roblox finish spawning everything
+                wait_precise(0.15)
+
+                -- Hide any existing Decals that spawned
+                for _, child in pairs(v:GetChildren()) do
+                    pcall(function()
+                        if child:IsA("Decal") then
+                            child.Transparency = 1
+                        elseif child:IsA("BillboardGui") then
+                            child.Enabled = false
+                        end
+                    end)
+                end
+            end)
+        end)
+    end)
+end
+
+function Farm.Functions.optimize()
+
+    local IGNORED = workspace:WaitForChild("Ignored")
+    local FLOOR_PARTS = workspace:WaitForChild("FloorParts")
+    local PLAYERS_FOLDER = workspace:WaitForChild("Players")
+    local IGNORED_FOLDER = workspace:WaitForChild("Ignored")
+    local SPAWN = IGNORED:WaitForChild("Spawn")
+    local SHOP = IGNORED:WaitForChild("Shop")
+    local DROP = IGNORED:WaitForChild("Drop")
+    local SHOE_NPC = IGNORED:FindFirstChild("Clean the shoes on the floor and come to me for cash")
+    local LIGHTS = workspace:WaitForChild("Lights")
+    local CAMERA = workspace.CurrentCamera
+    local CASHIERS = workspace:WaitForChild("Cashiers")
+
+    LPH_JIT_MAX(function()
+        -- Delete everything in Workspace except FloorParts, Players, Ignored folders, Cashiers, Terrain, and Camera
+        for _, v in ipairs(workspace:GetChildren()) do
+            if v ~= FLOOR_PARTS and v ~= PLAYERS_FOLDER and v ~= IGNORED_FOLDER and v ~= CASHIERS and v ~= CAMERA and v.Name ~= "Terrain" and v.Name ~= "Camera" then
+                v:Destroy()
+            end
+        end
+        
+
+        -- Delete everything in LocalPlayer's PlayerGui and Backpack
+        if PLAYER then
+            local playerGui = PLAYER:FindFirstChild("PlayerGui")
+            if playerGui then
+                for _, v in ipairs(playerGui:GetChildren()) do
+                    if v.Name ~= "Camera" and v.Name ~= "FreecamUI" then
+                        pcall(function()
+                            v:Destroy()
+                        end)
+                    end
+                end
+            end
+
+            local backpack = PLAYER:FindFirstChild("Backpack")
+            if backpack then
+                for _, v in ipairs(backpack:GetChildren()) do
+                    -- Don't delete Combat tool (needed for punching) or Key (needed for unjailing)
+                    if v.Name ~= "Combat" and v.Name ~= "[Key]" then
+                        pcall(function()
+                            v:Destroy()
+                        end)
+                    end
+                end
+            end
+        end
+
+        -- Delete Lighting effects and children
+        for _, v in ipairs(Lighting:GetChildren()) do
+            pcall(function()
+                v:Destroy()
+            end)
+        end
+        
+
+
+        
+        -- Original code for processing descendants
+        for _, v in ipairs(workspace:GetDescendants()) do
+            if v:IsA("Part") or v:IsA("UnionOperation") or v:IsA("MeshPart") or v:IsA("CornerWedgePart") or v:IsA("TrussPart") or v:IsA("WedgePart") then
+                v.Material = "SmoothPlastic"
+                v.Reflectance = 0
+
+                -- Check if part should be kept
+                local shouldKeep = v.Name == "Radius" or v.Name == "Siren" or v.Name == "SNOWs_"
+                    or v == feetPlatform
+                    or v:IsA("VehicleSeat")
+                    or v:IsDescendantOf(PLAYERS_FOLDER)
+                    or v:IsDescendantOf(SPAWN)
+                    or v:IsDescendantOf(SHOP)
+                    or v:IsDescendantOf(DROP)
+                    or (SHOE_NPC and v:IsDescendantOf(SHOE_NPC))
+                    or v:IsDescendantOf(LIGHTS)
+                    or v:IsDescendantOf(FLOOR_PARTS)
+                    or v:IsDescendantOf(CASHIERS)
+                    or (PLAYER.Character and v:IsDescendantOf(PLAYER.Character))
+
+                if not shouldKeep then
+                    v:Destroy()
+                elseif v.Parent == SPAWN then
+                    v.CanCollide = true
+                elseif v.Parent == DROP then
+                    -- Keep CanCollide for items in Drop folder (shoes, money)
+                    v.CanCollide = false
+                end
+            elseif v:IsA("Decal") then
+                v:Destroy()
+            elseif v:IsA("ParticleEmitter") or v:IsA("Trail") then
+                pcall(function()
+                    v.Enabled = false
+                    v:Destroy()
+                end)
+            elseif v:IsA("Explosion") then
+                v.BlastPressure = 1
+                v.BlastRadius = 1
+            end
+        end
+        
+        --Snow
+        local snowSkippedFlag = false -- leave 1 snow left
+        for _, v in ipairs(IGNORED:GetChildren()) do
+            if v.Name == "SNOWs_" then
+                if snowSkippedFlag == false then
+                    snowSkippedFlag = true
+                else
+                    v:Destroy()
+                end
+            end
+        end
+        
+        for _, v in ipairs(Lighting:GetDescendants()) do
+            if v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect") or v:IsA("BloomEffect") or v:IsA("DepthOfFieldEffect") then
+                v.Enabled = false
+            end
+        end
+    end)();
+end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function Farm.Functions.BuyItem(name, isAmmo)
+    local itemModel = Farm.Functions.FindItem(name, isAmmo)
+
+    if not itemModel then
+        warn("Could not find item: " .. name)
+        return
+    end
+
+    if not itemModel:FindFirstChild("Head") then
+        warn("Item has no Head: " .. name)
+        return
+    end
+
+    if not isCharacterLoaded(PLAYER) then
+        warn("Character not loaded, cannot buy item")
+        return
+    end
+
+    local oldPos = PLAYER.Character.HumanoidRootPart.CFrame
+    local shopCFrame = itemModel.Head.CFrame * CFrame.new(0, -5, 0)  -- Hide UNDER item
+
+    teleport(shopCFrame)
+    wait_precise(0.2)
+    fireclickdetector(itemModel.ClickDetector)
+    wait_precise(0.2)
+    teleport(oldPos)
+end
+
+function Farm.Functions.GetAmmoCount()
+    local inventory = PLAYER:WaitForChild("DataFolder"):WaitForChild("Inventory")
+    local ammoItem = inventory:FindFirstChild(Farm.Weapon)
+    if ammoItem then
+        return tonumber(ammoItem.Value)
+    end
+    return 0
+end
+
+function Farm.Functions.GetEquippedGun()
+    local character = PLAYER.Character
+    if not character then return nil end
+    for _, child in pairs(character:GetChildren()) do
+        if child:IsA("Tool") and child.Name == Farm.Weapon then
+            return child
+        end
+    end
+    return nil
+end
+
+function Farm.Functions.EquipGun()
+    local backpack = PLAYER.Backpack
+    local character = PLAYER.Character
+    local gunInBackpack = backpack:FindFirstChild(Farm.Weapon)
+
+    if gunInBackpack then
+        gunInBackpack.Parent = character
+        wait_precise(0.2)
+        return character:FindFirstChild(Farm.Weapon)
+    end
+    return nil
+end
+
+-- Mask Equip Function
+function Farm.Functions.EquipMask(character)
+    if hasMask() then
+--         print("[MASK] Already have mask equipped")
+        return
+    end
+
+--     print("[MASK] Equipping mask...")
+
+    -- CRITICAL: If arrested, wait for jail state to stabilize
+    if isArrested() then
+--         print("[MASK] Player is arrested, waiting for jail state to stabilize...")
+        wait_precise(2)
+    end
+
+    -- Ensure character still exists after wait
+    character = PLAYER.Character
+    if not character then
+        warn("[MASK] Character disappeared!")
+        return
+    end
+
+    -- Find the mask button in shop
+    local maskButton = Farm.Functions.FindItem("Surgeon", false)
+    if not maskButton then
+        warn("[MASK] Could not find Mask in shop!")
+        return
+    end
+
+    -- Get mask price from button name
+    local currency = PLAYER:WaitForChild("DataFolder"):WaitForChild("Currency")
+    local maskPrice = tonumber(string.match(maskButton.Name, "%d+")) or 500
+--     print("[MASK] Mask costs: $" .. maskPrice)
+
+    -- If not enough money, farm shoe jobs first
+    if currency.Value < maskPrice then
+--         print("[MASK] Not enough money for mask ($" .. currency.Value .. " / $" .. maskPrice .. "). Farming shoe job...")
+
+        local farmStartTime = tick()
+        local maxFarmTime = 120  -- Max 2 minutes
+
+        while currency.Value < maskPrice and tick() - farmStartTime < maxFarmTime do
+            Farm.Functions.FarmShoeJob(character)
+
+            if currency.Value >= maskPrice then
+                break
+            end
+        end
+
+        if currency.Value < maskPrice then
+            warn("[MASK] Timeout farming for mask money!")
+            return
+        end
+    end
+
+    -- Now buy and use the mask
+    if currency.Value >= maskPrice then
+--         print("[MASK] Buying mask...")
+
+        -- Teleport UNDER mask shop to hide (like ATMs)
+        local maskCFrame = CFrame.new(maskButton.Head.Position + Vector3.new(0, -5, 0))
+        teleport(maskCFrame)
+        wait_precise(2)  -- Wait for teleport to stabilize
+
+        -- Verify still at shop location after teleport
+        character.HumanoidRootPart.CFrame = maskCFrame
+        wait_precise(1)
+
+        -- Buy mask - keep clicking until it appears
+--         print("[MASK] Clicking mask button...")
+        local buyAttempts = 0
+        while not (PLAYER.Backpack:FindFirstChild("[Mask]") or character:FindFirstChild("[Mask]")) and buyAttempts < 20 do
+            -- CRITICAL: Stay UNDER shop while buying
+            character.HumanoidRootPart.CFrame = maskCFrame
+            fireclickdetector(maskButton:FindFirstChildOfClass("ClickDetector"))
+            wait_precise(0.5)
+            buyAttempts = buyAttempts + 1
+        end
+
+        -- Verify mask was purchased
+        wait_precise(1)
+        if not (PLAYER.Backpack:FindFirstChild("[Mask]") or character:FindFirstChild("[Mask]")) then
+            warn("[MASK] Failed to buy mask after " .. buyAttempts .. " attempts!")
+            return
+        end
+
+--         print("[MASK] Mask purchased!")
+        wait_precise(1)
+
+        -- Equip mask while staying UNDER shop
+        local mask = PLAYER.Backpack:FindFirstChild("[Mask]")
+        if mask then
+--             print("[MASK] Equipping mask...")
+            character.HumanoidRootPart.CFrame = maskCFrame  -- Stay UNDER shop
+            mask.Parent = character
+            wait_precise(1.5)  -- Wait for mask to be equipped
+        else
+            warn("[MASK] Mask not found in backpack!")
+            return
+        end
+
+        -- Verify mask is equipped
+        wait_precise(0.5)
+        if not character:FindFirstChild("[Mask]") then
+            warn("[MASK] Mask failed to equip!")
+            return
+        end
+
+--         print("[MASK] Mask equipped in character!")
+
+        -- IMPORTANT: Stay UNDER shop while activating mask
+--         print("[MASK] Activating mask (staying UNDER shop)...")
+        local timeout = tick()
+        while not hasMask() and tick() - timeout < 15 do
+            -- CRITICAL: Stay UNDER shop location while activating
+            character.HumanoidRootPart.CFrame = maskCFrame
+
+            local maskTool = character:FindFirstChild("[Mask]")
+            if maskTool and maskTool.Activate then
+                maskTool:Activate()
+                wait_precise(0.5)  -- Wait between activations
+            else
+                warn("[MASK] Mask tool disappeared!")
+                break
+            end
+        end
+
+        -- Wait a bit to ensure mask activation processed
+        wait_precise(1)
+
+        if hasMask() then
+--             print("[MASK] Successfully equipped mask!")
+            wait_precise(1)  -- Extra wait before continuing farming
+        else
+            warn("[MASK] Failed to activate mask within timeout")
+        end
+    end
+end
+
+-- Shoe Job Farming Function
+function Farm.Functions.FarmShoeJob(character)
+    if not isCharacterLoaded(PLAYER) then return end
+
+    local bodyEffects = character:WaitForChild("BodyEffects")
+    local shoeNPC = workspace.Ignored:FindFirstChild("Clean the shoes on the floor and come to me for cash")
+
+    if not shoeNPC then
+        warn("Shoe NPC not found!")
+        return
+    end
+
+--     print("Farming shoe jobs...")
+
+    -- Look for shoes to collect
+    local foundShoe = false
+    for _, shoe in ipairs(CASH_DROP:GetChildren()) do
+        if shoe.Name == "MeshPart" and shoe:FindFirstChildOfClass("ClickDetector") then
+            foundShoe = true
+            local shoeCFrame = CFrame.new(shoe.Position + Vector3.new(0, -3, 0))
+            teleport(shoeCFrame)
+            wait_precise(0.2)
+
+            -- Click shoe multiple times to ensure pickup
+            for i = 1, 3 do
+                if shoe:FindFirstChildOfClass("ClickDetector") then
+                    character.HumanoidRootPart.CFrame = shoeCFrame  -- Stay UNDER shoe
+                    fireclickdetector(shoe:FindFirstChildOfClass("ClickDetector"))
+                    wait_precise(0.1)
+                end
+            end
+
+            -- Turn in shoes if collected any
+            if bodyEffects:FindFirstChild("ShoesCollect") and bodyEffects.ShoesCollect.Value > 0 then
+--                 print("Turning in " .. bodyEffects.ShoesCollect.Value .. " shoes...")
+                local npcCFrame = CFrame.new(shoeNPC.HumanoidRootPart.Position + Vector3.new(0, -5, 0))
+                teleport(npcCFrame)
+                wait_precise(0.2)
+
+                while bodyEffects.ShoesCollect.Value > 0 do
+                    character.HumanoidRootPart.CFrame = npcCFrame  -- Stay UNDER NPC
+                    fireclickdetector(shoeNPC:FindFirstChildOfClass("ClickDetector"))
+                    wait_precise(0.1)
+                end
+--                 print("Shoes turned in!")
+            end
+            break  -- Only do one shoe at a time
+        end
+    end
+
+    if not foundShoe then
+--         print("No shoes available, waiting for shoes to spawn...")
+        wait_precise(2)
+    end
+end
+
+-- Auto-Unarrest Function
+function Farm.Functions.Unarrest(character)
+--     print("[UNARREST] Player is arrested! Starting unarrest process...")
+
+    -- CRITICAL: Wait for jail teleport to complete
+--     print("[UNARREST] Waiting for jail teleport to complete...")
+    wait_precise(3)  -- Wait for game to fully process jail teleport
+
+    -- Ensure character still exists after wait
+    character = PLAYER.Character
+    if not character then
+        warn("[UNARREST] Character disappeared during jail teleport!")
+        return
+    end
+
+    local bodyEffects = character:WaitForChild("BodyEffects")
+    local currency = PLAYER:WaitForChild("DataFolder"):WaitForChild("Currency")
+
+    -- Verify still arrested after wait
+    if not isArrested() then
+--         print("[UNARREST] No longer arrested, skipping unarrest")
+        return
+    end
+
+    -- Find the key button in shop
+    local keyButton = Farm.Functions.FindItem("Key", false)
+    if not keyButton then
+        warn("[UNARREST] Could not find Key in shop!")
+        return
+    end
+
+    -- Get key price from button name
+    local keyPrice = tonumber(string.match(keyButton.Name, "%d+")) or 500
+--     print("[UNARREST] Key costs: $" .. keyPrice)
+
+    -- If not enough money, farm shoe jobs first
+    if currency.Value < keyPrice then
+--         print("Not enough money for key ($" .. currency.Value .. " / $" .. keyPrice .. "). Farming shoe job...")
+
+        -- Farm shoes until we have enough money
+        while currency.Value < keyPrice and isArrested() do
+            Farm.Functions.FarmShoeJob(character)
+
+            if currency.Value >= keyPrice then
+                break
+            end
+        end
+
+    end
+
+    -- Now buy and use the key
+    if currency.Value >= keyPrice then
+--         print("[UNARREST] Buying key...")
+
+        -- Teleport UNDER key shop to hide (like ATMs)
+        local keyCFrame = CFrame.new(keyButton.Head.Position + Vector3.new(0, -5, 0))
+        teleport(keyCFrame)
+        wait_precise(2)  -- Wait for teleport to stabilize
+
+        -- Verify still at shop location after teleport
+        character.HumanoidRootPart.CFrame = keyCFrame
+        wait_precise(1)
+
+        -- Buy key - keep clicking until it appears
+--         print("[UNARREST] Clicking key button...")
+        local buyAttempts = 0
+        while not (PLAYER.Backpack:FindFirstChild("[Key]") or character:FindFirstChild("[Key]")) and buyAttempts < 20 do
+            -- Stay UNDER shop while buying
+            character.HumanoidRootPart.CFrame = keyCFrame
+
+            fireclickdetector(keyButton:FindFirstChildOfClass("ClickDetector"))
+            wait_precise(0.5)
+            buyAttempts = buyAttempts + 1
+        end
+
+        -- Verify key was purchased
+        wait_precise(1)
+        if not (PLAYER.Backpack:FindFirstChild("[Key]") or character:FindFirstChild("[Key]")) then
+            warn("[UNARREST] Failed to buy key after " .. buyAttempts .. " attempts!")
+            return
+        end
+
+--         print("[UNARREST] Key purchased!")
+        wait_precise(1)
+
+        -- Equip key while staying UNDER shop
+        local key = PLAYER.Backpack:FindFirstChild("[Key]")
+        if key then
+--             print("[UNARREST] Equipping key...")
+            character.HumanoidRootPart.CFrame = keyCFrame  -- Stay UNDER shop
+            key.Parent = character
+            wait_precise(1.5)  -- Wait for key to be equipped
+        else
+            warn("[UNARREST] Key not found in backpack!")
+            return
+        end
+
+        -- Verify key is equipped
+        wait_precise(0.5)
+        if not character:FindFirstChild("[Key]") then
+            warn("[UNARREST] Key failed to equip!")
+            return
+        end
+
+--         print("[UNARREST] Key equipped successfully!")
+
+        -- IMPORTANT: Stay UNDER shop while using key
+--         print("[UNARREST] Using key to unlock (staying UNDER shop)...")
+        local timeout = tick()
+        while isArrested() and tick() - timeout < 15 do
+            -- CRITICAL: Stay UNDER shop location while using key
+            character.HumanoidRootPart.CFrame = keyCFrame
+
+            local keyTool = character:FindFirstChild("[Key]")
+            if keyTool and keyTool.Activate then
+                keyTool:Activate()
+                wait_precise(0.5)  -- Wait between activations
+            else
+                warn("[UNARREST] Key tool disappeared!")
+                break
+            end
+        end
+
+        -- Wait a bit to ensure unarrest processed
+        wait_precise(1)
+
+        if not isArrested() then
+--             print("[UNARREST] Successfully unarrested!")
+            wait_precise(1)  -- Extra wait before continuing farming
+        else
+            warn("[UNARREST] Failed to unarrest within timeout")
+        end
+    end
+end
+
+
+--[[ Farming Logic Functions ]]--
+
+function Farm.Functions.FindNextAtm()
+    for i, atm in ipairs(ATMS:GetChildren()) do
+        -- Skip VAULT ATMs (can't be broken)
+        if not string.find(atm.Name:upper(), "VAULT") then
+            -- If ATM range is assigned, check if ATM is in range
+            local inRange = true
+            if Farm.ATMRange.Assigned then
+                if i < Farm.ATMRange.Start or i > Farm.ATMRange.End then
+                    inRange = false
+                end
+            end
+
+            if inRange then
+                local humanoid = atm:FindFirstChild("Humanoid")
+                local head = atm:FindFirstChild("Head")
+                if humanoid and head and humanoid.Health > 0 then
+                    Farm.CurrentTargetAtm = atm
+                    return atm, i  -- Return both ATM and its index
+                end
+            end
+        end
+    end
+    Farm.CurrentTargetAtm = nil
+    return nil, nil
+end
+
+function Farm.Functions.PunchTarget(targetAtm, atmIndex)
+    local humanoid = targetAtm:FindFirstChild("Humanoid")
+    if not humanoid then
+        warn("No Humanoid found on ATM")
+        return
+    end
+
+    local targetHead = targetAtm:FindFirstChild("Head")
+    if not targetHead then
+        warn("Could not find Head on ATM: " .. targetAtm.Name)
+        return
+    end
+
+    -- Move problematic ATMs to better positions
+    if atmIndex == 15 then
+        targetAtm:MoveTo(Vector3.new(-621.948, 24, -286.52))
+        wait_precise(0.2)
+    elseif atmIndex == 16 then
+        targetAtm:MoveTo(Vector3.new(-631.948, 24, -286.52))
+        wait_precise(0.2)
+    end
+
+    -- Re-find the head after moving (in case it changed)
+    targetHead = targetAtm:FindFirstChild("Head")
+    if not targetHead then
+        warn("Head disappeared after moving ATM!")
+        return
+    end
+
+
+    -- Teleport to ATM ONCE before starting the punch loop
+    if not isCharacterLoaded(PLAYER) then
+        warn("Character not loaded, skipping ATM")
+        return
+    end
+
+    local character = PLAYER.Character
+    local combat = PLAYER.Backpack:FindFirstChild("Combat") or character:FindFirstChild("Combat")
+
+    if not combat then
+        warn("No Combat tool found! Skipping ATM.")
+        return
+    end
+
+    -- Check targetHead has a valid CFrame before teleporting
+    if not targetHead or not targetHead.Parent then
+        warn("Target Head was deleted or has no parent!")
+        return
+    end
+
+
+    -- Check BasePart count to determine proper positioning
+    local partCount = 0
+    for _, part in pairs(targetAtm:GetDescendants()) do
+        if part:IsA("BasePart") then
+            partCount = partCount + 1
+        end
+    end
+    local yOffset = (partCount == 10) and -4.5 or -7
+
+    -- Safely create the teleport CFrame (position under the ATM to hide)
+    local success, targetCFrame = pcall(function()
+        return targetHead.CFrame * CFrame.new(0, yOffset, 1.3)
+    end)
+
+    if not success or not targetCFrame then
+        warn("Failed to calculate target CFrame for ATM!")
+        return
+    end
+
+
+
+    -- Teleport to the ATM position ONCE initially
+    teleport(targetCFrame)
+    wait_precise(0.3)
+
+
+    -- Track time for re-teleporting
+    local lastTeleportTime = tick()
+
+    -- Now punch repeatedly, re-teleporting every 5 seconds
+    while humanoid.Health > 0 and Farm.MasterSwitch and PLAYER.Character == character do
+        if not isCharacterLoaded(PLAYER) then
+            break
+        end
+
+        -- Check if arrested during farming
+        if isArrested() then
+--             print("[PUNCH LOOP] Got arrested while farming ATM! Breaking out of punch loop...")
+            break
+        end
+
+        -- Re-teleport every 5 seconds to stay in position (under the ATM)
+        if tick() - lastTeleportTime >= 5 then
+            if targetHead and targetHead.Parent and targetAtm then
+                -- Recalculate BasePart count in case it changed
+                local partCount = 0
+                for _, part in pairs(targetAtm:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        partCount = partCount + 1
+                    end
+                end
+                local yOffset = (partCount == 10) and -4.5 or -7
+
+                local success, newCFrame = pcall(function()
+                    return targetHead.CFrame * CFrame.new(0, yOffset, 1.3)
+                end)
+                if success and newCFrame then
+                    teleport(newCFrame)
+                    lastTeleportTime = tick()
+                end
+            end
+        end
+
+        -- Refresh combat reference
+        combat = PLAYER.Backpack:FindFirstChild("Combat") or character:FindFirstChild("Combat")
+
+        if not combat then
+            warn("Combat tool lost during punching!")
+            break
+        end
+
+        -- Equip and activate Combat
+        combat.Parent = character
+        combat:Activate()
+
+        wait_precise(0.1)
+    end
+
+end
+
+function Farm.Functions.CollectCash()
+    if not isCharacterLoaded(PLAYER) then return end
+
+    local character = PLAYER.Character
+    local humanoidRootPart = character.HumanoidRootPart
+
+    for _, v in pairs(CASH_DROP:GetDescendants()) do
+        if v:IsA("ClickDetector") and v.Parent and v.Parent.Name:find("Money") then
+            local distance = (v.Parent.Position - humanoidRootPart.Position).magnitude
+            if distance <= 18 then
+                repeat
+                    task.wait()
+                    fireclickdetector(v)
+                until not v or not v.Parent or not v.Parent.Parent
+            end
+        end
+    end
+end
+
+
+sethiddenproperty(PLAYER, "SimulationRadius", 0)
+UserSettings().GameSettings.MasterVolume = 0
+UserSettings().GameSettings.SavedQualityLevel = 0
+setfpscap(getgenv().dhsSettings.AltFpsCap)
+Lighting.GlobalShadows = false
+Lighting.FogEnd = 9e9
+settings().Rendering.QualityLevel = 1
+
+
+
+
+
+
+local cleanupConnections = {}
+--Character appearance loaded alt version
+local function characterAppearanceLoadedAltVersion(character, player)
+    if player ~= PLAYER then
+        --Cleanup items
+        cleanupConnections[character] = character.ChildAdded:Connect(function(child)
+            while child.Parent == nil do task.wait() end
+            wait_precise(2)
+            child:Destroy()
+        end)
+    else
+        --character:WaitForChild("Humanoid"):SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+--         print('Player')
+    end
+
+    wait_precise(1)
+
+    -- Disable animations for performance
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if animator then
+            -- Stop all currently playing animations
+            for _, track in pairs(animator:GetPlayingAnimationTracks()) do
+                track:Stop()
+                track:Destroy()
+            end
+
+            -- Prevent new animations from playing (all players including local)
+            animator.AnimationPlayed:Connect(function(animationTrack)
+                animationTrack:Stop()
+                animationTrack:Destroy()
+            end)
+        end
+    end
+
+    --Destroy accessories for optimisation
+    for _, v in ipairs(character:GetChildren()) do
+        if v:IsA("Accessory") or v:IsA("Shirt") or v:IsA("ShirtGraphic") or v:IsA("Pants") then
+            v:Destroy()
+        elseif v.Name == "Head" then
+            task.spawn(function()
+                local face = v:WaitForChild("face", 5)
+                if face then face:Destroy() end
+            end)
+        end
+    end
+end
+
+
+
+
+
+local function setupPlayerAltVersion(player)
+
+    while not isCharacterLoaded(player) do task.wait() end -- wait until player has loaded
+    local character = player.Character
+
+    characterAppearanceLoadedAltVersion(character, player)
+    player.CharacterAdded:Connect(function(character)
+        while not isCharacterLoaded(player) do task.wait() end -- wait until player has fully loaded
+        characterAppearanceLoadedAltVersion(character, player)
+    end)
+end
+
+
+
+for _, player in ipairs(Players:GetPlayers()) do
+    task.spawn(function()
+        setupPlayerAltVersion(player)
+    end)
+end
+Players.PlayerAdded:Connect(setupPlayerAltVersion)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--[[ Farm GUI ]]--
+
+local FarmGui
+
+local function createFarmGui()
+    if not SHOW_GUI then return end
+
+    local PLAYER_CASH = PLAYER:WaitForChild("DataFolder"):WaitForChild("Currency")
+    Farm.Stats.StartingCash = PLAYER_CASH.Value
+
+    -- Create main GUI
+    FarmGui = Instance.new("ScreenGui")
+    FarmGui.Name = "FarmGui"
+    FarmGui.IgnoreGuiInset = true
+    FarmGui.DisplayOrder = 5
+    FarmGui.Parent = CoreGui
+
+    -- Background with blur
+    local Background = Instance.new("Frame")
+    Background.Name = "Background"
+    Background.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+    Background.BackgroundTransparency = 0
+    Background.Size = UDim2.new(1, 0, 1, 0)
+    Background.BorderSizePixel = 0
+    Background.Parent = FarmGui
+
+    -- Main Card Container
+    local InfoCard = Instance.new("Frame")
+    InfoCard.Name = "InfoCard"
+    InfoCard.AnchorPoint = Vector2.new(0.5, 0.5)
+    InfoCard.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+    InfoCard.BackgroundTransparency = 0.15
+    InfoCard.Position = UDim2.new(0.5, 0, 0.5, 0)
+    InfoCard.Size = UDim2.new(0, 320, 0, 420)  -- Adjusted for 4x4 layout
+    InfoCard.BorderSizePixel = 0
+    InfoCard.Parent = FarmGui
+    addCorner(InfoCard, 12)
+
+    -- Add gradient to card
+    local cardGradient = Instance.new("UIGradient")
+    cardGradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 15, 20)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(25, 25, 30)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(15, 15, 20))
+    })
+    cardGradient.Rotation = 45
+    cardGradient.Parent = InfoCard
+
+    -- Profile Picture Container
+    local ProfileFrame = Instance.new("Frame")
+    ProfileFrame.Name = "ProfileFrame"
+    ProfileFrame.AnchorPoint = Vector2.new(0.5, 0)
+    ProfileFrame.BackgroundColor3 = Color3.fromRGB(40, 40, 45)
+    ProfileFrame.Position = UDim2.new(0.5, 0, 0, 20)
+    ProfileFrame.Size = UDim2.new(0, 100, 0, 100)
+    ProfileFrame.BorderSizePixel = 0
+    ProfileFrame.Parent = InfoCard
+    addCorner(ProfileFrame, 50)
+
+    -- Profile Picture
+    local ProfileImage = Instance.new("ImageLabel")
+    ProfileImage.Name = "ProfileImage"
+    ProfileImage.BackgroundTransparency = 1
+    ProfileImage.Size = UDim2.new(1, -4, 1, -4)
+    ProfileImage.Position = UDim2.new(0, 2, 0, 2)
+    ProfileImage.Image = "https://www.roblox.com/headshot-thumbnail/image?userId="..PLAYER.UserId.."&width=150&height=150&format=png"
+    ProfileImage.Parent = ProfileFrame
+    addCorner(ProfileImage, 48)
+
+    -- Farm Badge
+    local FarmBadge = Instance.new("TextLabel")
+    FarmBadge.Name = "FarmBadge"
+    FarmBadge.AnchorPoint = Vector2.new(0.5, 0)
+    FarmBadge.Position = UDim2.new(0.5, 0, 0, 130)
+    FarmBadge.Size = UDim2.new(0, 100, 0, 20)
+    FarmBadge.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    FarmBadge.BackgroundTransparency = 0.2
+    FarmBadge.BorderSizePixel = 0
+    FarmBadge.TextColor3 = Color3.fromRGB(200, 200, 210)
+    FarmBadge.Text = "DHS FARM"
+    FarmBadge.TextSize = 12
+    FarmBadge.Font = Enum.Font.GothamBold
+    FarmBadge.Parent = InfoCard
+    addCorner(FarmBadge, 4)
+
+    -- Display Name
+    local DisplayName = Instance.new("TextLabel")
+    DisplayName.Name = "DisplayName"
+    DisplayName.AnchorPoint = Vector2.new(0.5, 0)
+    DisplayName.Position = UDim2.new(0.5, 0, 0, 160)
+    DisplayName.Size = UDim2.new(1, -40, 0, 28)
+    DisplayName.BackgroundTransparency = 1
+    DisplayName.TextColor3 = Color3.fromRGB(255, 255, 255)
+    DisplayName.Text = PLAYER.DisplayName
+    DisplayName.TextSize = 22
+    DisplayName.Font = Enum.Font.GothamBold
+    DisplayName.TextTruncate = Enum.TextTruncate.AtEnd
+    DisplayName.Parent = InfoCard
+
+    -- Username
+    local Username = Instance.new("TextLabel")
+    Username.Name = "Username"
+    Username.AnchorPoint = Vector2.new(0.5, 0)
+    Username.Position = UDim2.new(0.5, 0, 0, 188)
+    Username.Size = UDim2.new(1, -40, 0, 18)
+    Username.BackgroundTransparency = 1
+    Username.TextColor3 = Color3.fromRGB(180, 180, 190)
+    Username.Text = "@"..PLAYER.Name
+    Username.TextSize = 14
+    Username.Font = Enum.Font.Gotham
+    Username.TextTruncate = Enum.TextTruncate.AtEnd
+    Username.Parent = InfoCard
+
+    -- Divider Line
+    local Divider = Instance.new("Frame")
+    Divider.Name = "Divider"
+    Divider.AnchorPoint = Vector2.new(0.5, 0)
+    Divider.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    Divider.BackgroundTransparency = 0.5
+    Divider.Position = UDim2.new(0.5, 0, 0, 218)
+    Divider.Size = UDim2.new(1, -40, 0, 1)
+    Divider.BorderSizePixel = 0
+    Divider.Parent = InfoCard
+
+    -- LEFT COLUMN (4 stats)
+
+    -- Starting Cash (left #1)
+    local StartingCash = Instance.new("TextLabel")
+    StartingCash.Name = "StartingCash"
+    StartingCash.Position = UDim2.new(0, 20, 0, 230)
+    StartingCash.Size = UDim2.new(0.48, -10, 0, 35)
+    StartingCash.BackgroundTransparency = 1
+    StartingCash.TextColor3 = Color3.fromRGB(200, 200, 200)
+    StartingCash.RichText = true
+    StartingCash.Text = "Starting Balance<br/><font size='18' color='rgb(100,200,100)'>$"..commaValue(Farm.Stats.StartingCash).."</font>"
+    StartingCash.TextSize = 13
+    StartingCash.TextXAlignment = Enum.TextXAlignment.Left
+    StartingCash.TextYAlignment = Enum.TextYAlignment.Top
+    StartingCash.Font = Enum.Font.Gotham
+    StartingCash.Parent = InfoCard
+
+    -- Current Cash (left #2)
+    Farm.GUI.CurrentCashLabel = Instance.new("TextLabel")
+    Farm.GUI.CurrentCashLabel.Name = "CurrentCash"
+    Farm.GUI.CurrentCashLabel.Position = UDim2.new(0, 20, 0, 270)
+    Farm.GUI.CurrentCashLabel.Size = UDim2.new(0.48, -10, 0, 35)
+    Farm.GUI.CurrentCashLabel.BackgroundTransparency = 1
+    Farm.GUI.CurrentCashLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.CurrentCashLabel.RichText = true
+    Farm.GUI.CurrentCashLabel.Text = "Current Balance<br/><font size='18' color='rgb(100,200,100)'>$"..commaValue(PLAYER_CASH.Value).."</font>"
+    Farm.GUI.CurrentCashLabel.TextSize = 13
+    Farm.GUI.CurrentCashLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.CurrentCashLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.CurrentCashLabel.Font = Enum.Font.Gotham
+    Farm.GUI.CurrentCashLabel.Parent = InfoCard
+
+    -- Cash Change (left #3)
+    Farm.GUI.CashGainedLostLabel = Instance.new("TextLabel")
+    Farm.GUI.CashGainedLostLabel.Name = "CashGainedLost"
+    Farm.GUI.CashGainedLostLabel.Position = UDim2.new(0, 20, 0, 310)
+    Farm.GUI.CashGainedLostLabel.Size = UDim2.new(0.48, -10, 0, 35)
+    Farm.GUI.CashGainedLostLabel.BackgroundTransparency = 1
+    Farm.GUI.CashGainedLostLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.CashGainedLostLabel.RichText = true
+    Farm.GUI.CashGainedLostLabel.Text = "Change<br/><font size='18' color='rgb(180,180,180)'>$0</font>"
+    Farm.GUI.CashGainedLostLabel.TextSize = 13
+    Farm.GUI.CashGainedLostLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.CashGainedLostLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.CashGainedLostLabel.Font = Enum.Font.Gotham
+    Farm.GUI.CashGainedLostLabel.Parent = InfoCard
+
+    -- ATMs Broken (left #4)
+    Farm.GUI.ATMsBrokenLabel = Instance.new("TextLabel")
+    Farm.GUI.ATMsBrokenLabel.Name = "ATMsBroken"
+    Farm.GUI.ATMsBrokenLabel.Position = UDim2.new(0, 20, 0, 350)
+    Farm.GUI.ATMsBrokenLabel.Size = UDim2.new(0.48, -10, 0, 35)
+    Farm.GUI.ATMsBrokenLabel.BackgroundTransparency = 1
+    Farm.GUI.ATMsBrokenLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.ATMsBrokenLabel.RichText = true
+    Farm.GUI.ATMsBrokenLabel.Text = "ATMs Broken<br/><font size='18' color='rgb(255,200,100)'>0</font>"
+    Farm.GUI.ATMsBrokenLabel.TextSize = 13
+    Farm.GUI.ATMsBrokenLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.ATMsBrokenLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.ATMsBrokenLabel.Font = Enum.Font.Gotham
+    Farm.GUI.ATMsBrokenLabel.Parent = InfoCard
+
+    -- RIGHT COLUMN (4 stats)
+
+    -- ATM Range (right #1)
+    Farm.GUI.ATMRangeLabel = Instance.new("TextLabel")
+    Farm.GUI.ATMRangeLabel.Name = "ATMRange"
+    Farm.GUI.ATMRangeLabel.Position = UDim2.new(0.52, 10, 0, 230)
+    Farm.GUI.ATMRangeLabel.Size = UDim2.new(0.48, -30, 0, 35)
+    Farm.GUI.ATMRangeLabel.BackgroundTransparency = 1
+    Farm.GUI.ATMRangeLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.ATMRangeLabel.RichText = true
+    if Farm.ATMRange.Assigned then
+        local atmCount = Farm.ATMRange.End - Farm.ATMRange.Start + 1
+        Farm.GUI.ATMRangeLabel.Text = "ATM Range<br/><font size='18' color='rgb(150,200,255)'>"..Farm.ATMRange.Start.."-"..Farm.ATMRange.End.." ("..atmCount..")</font>"
+    else
+        Farm.GUI.ATMRangeLabel.Text = "ATM Range<br/><font size='18' color='rgb(180,180,180)'>All (27)</font>"
+    end
+    Farm.GUI.ATMRangeLabel.TextSize = 13
+    Farm.GUI.ATMRangeLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.ATMRangeLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.ATMRangeLabel.Font = Enum.Font.Gotham
+    Farm.GUI.ATMRangeLabel.Parent = InfoCard
+
+    -- Alts Farming (right #2)
+    Farm.GUI.AltsCountLabel = Instance.new("TextLabel")
+    Farm.GUI.AltsCountLabel.Name = "AltsCount"
+    Farm.GUI.AltsCountLabel.Position = UDim2.new(0.52, 10, 0, 270)
+    Farm.GUI.AltsCountLabel.Size = UDim2.new(0.48, -30, 0, 35)
+    Farm.GUI.AltsCountLabel.BackgroundTransparency = 1
+    Farm.GUI.AltsCountLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.AltsCountLabel.RichText = true
+    if Farm.ATMRange.Assigned then
+        Farm.GUI.AltsCountLabel.Text = "Alts Farming<br/><font size='18' color='rgb(255,150,100)'>"..Farm.ATMRange.TotalAlts.."</font>"
+    else
+        Farm.GUI.AltsCountLabel.Text = "Alts Farming<br/><font size='18' color='rgb(180,180,180)'>Solo</font>"
+    end
+    Farm.GUI.AltsCountLabel.TextSize = 13
+    Farm.GUI.AltsCountLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.AltsCountLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.AltsCountLabel.Font = Enum.Font.Gotham
+    Farm.GUI.AltsCountLabel.Parent = InfoCard
+
+    -- Time Elapsed (right #3)
+    Farm.GUI.TimeElapsedLabel = Instance.new("TextLabel")
+    Farm.GUI.TimeElapsedLabel.Name = "TimeElapsed"
+    Farm.GUI.TimeElapsedLabel.Position = UDim2.new(0.52, 10, 0, 310)
+    Farm.GUI.TimeElapsedLabel.Size = UDim2.new(0.48, -30, 0, 35)
+    Farm.GUI.TimeElapsedLabel.BackgroundTransparency = 1
+    Farm.GUI.TimeElapsedLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.TimeElapsedLabel.RichText = true
+    Farm.GUI.TimeElapsedLabel.Text = "Time Elapsed<br/><font size='18' color='rgb(150,150,255)'>0s</font>"
+    Farm.GUI.TimeElapsedLabel.TextSize = 13
+    Farm.GUI.TimeElapsedLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.TimeElapsedLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.TimeElapsedLabel.Font = Enum.Font.Gotham
+    Farm.GUI.TimeElapsedLabel.Parent = InfoCard
+
+    -- Status (right #4)
+    Farm.GUI.StatusLabel = Instance.new("TextLabel")
+    Farm.GUI.StatusLabel.Name = "Status"
+    Farm.GUI.StatusLabel.Position = UDim2.new(0.52, 10, 0, 350)
+    Farm.GUI.StatusLabel.Size = UDim2.new(0.48, -30, 0, 35)
+    Farm.GUI.StatusLabel.BackgroundTransparency = 1
+    Farm.GUI.StatusLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    Farm.GUI.StatusLabel.RichText = true
+    Farm.GUI.StatusLabel.Text = "Status<br/><font size='18' color='rgb(100,200,255)'>Starting...</font>"
+    Farm.GUI.StatusLabel.TextSize = 13
+    Farm.GUI.StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    Farm.GUI.StatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+    Farm.GUI.StatusLabel.Font = Enum.Font.Gotham
+    Farm.GUI.StatusLabel.Parent = InfoCard
+
+    -- Cash update listener
+    PLAYER_CASH:GetPropertyChangedSignal("Value"):Connect(function()
+        local newValue = PLAYER_CASH.Value
+        Farm.GUI.CurrentCashLabel.Text = "Current Balance<br/><font size='18' color='rgb(100,200,100)'>$"..commaValue(newValue).."</font>"
+        local cashDifference = newValue - Farm.Stats.StartingCash
+        if cashDifference < 0 then
+            Farm.GUI.CashGainedLostLabel.Text = "Change<br/><font size='18' color='rgb(255,100,100)'>-$"..commaValue(math.abs(cashDifference)).."</font>"
+        elseif cashDifference > 0 then
+            Farm.GUI.CashGainedLostLabel.Text = "Change<br/><font size='18' color='rgb(100,255,100)'>+$"..commaValue(cashDifference).."</font>"
+        else
+            Farm.GUI.CashGainedLostLabel.Text = "Change<br/><font size='18' color='rgb(180,180,180)'>$0</font>"
+        end
+    end)
+
+    -- Start time tracker
+    Farm.Stats.StartTime = tick()
+
+    -- Time update loop
+    task.spawn(function()
+        while FarmGui and FarmGui.Parent do
+            local elapsed = tick() - Farm.Stats.StartTime
+            if Farm.GUI.TimeElapsedLabel then
+                Farm.GUI.TimeElapsedLabel.Text = "Time Elapsed<br/><font size='18' color='rgb(150,150,255)'>"..formatElapsedTime(elapsed).."</font>"
+            end
+            task.wait(1)
+        end
+    end)
+
+    -- Debug: Confirm labels were created
+--     print("[ATM Farm] 🎨 GUI Created! Labels status:")
+--     print("  - AltsCountLabel: "..tostring(Farm.GUI.AltsCountLabel ~= nil))
+--     print("  - ATMRangeLabel: "..tostring(Farm.GUI.ATMRangeLabel ~= nil))
+--     print("  - StatusLabel: "..tostring(Farm.GUI.StatusLabel ~= nil))
+--     print("  - CurrentCashLabel: "..tostring(Farm.GUI.CurrentCashLabel ~= nil))
+end
+
+-- Update GUI stats
+function Farm.Functions.UpdateStatus(status)
+    Farm.Stats.Status = status
+    if Farm.GUI.StatusLabel then
+        local color = "rgb(100,200,255)"
+        if status:find("Farming") then
+            color = "rgb(100,255,100)"
+        elseif status:find("Arrested") then
+            color = "rgb(255,100,100)"
+        elseif status:find("Mask") or status:find("Key") then
+            color = "rgb(255,200,100)"
+        end
+        Farm.GUI.StatusLabel.Text = "Status<br/><font size='18' color='"..color.."'>"..status.."</font>"
+    end
+end
+
+function Farm.Functions.UpdateATMsBroken()
+    Farm.Stats.ATMsBroken = Farm.Stats.ATMsBroken + 1
+    if Farm.GUI.ATMsBrokenLabel then
+        Farm.GUI.ATMsBrokenLabel.Text = "ATMs Broken<br/><font size='18' color='rgb(255,200,100)'>"..Farm.Stats.ATMsBroken.."</font>"
+    end
+end
+
+--[[ Main Loop ]]--
+
+
+-- Wait for player and character to load before optimizing
+repeat task.wait() until PLAYER and PLAYER.Character
+
+Farm.Functions.optimize()
+setupCashHiding()
+requestATMAssignment()  -- Request ATM range from backend
+createFarmGui()
+RunService:Set3dRenderingEnabled(false)  -- Disable 3D rendering after GUI is created
+
+-- Start heartbeat loop in background
+task.spawn(function()
+    while Farm.MasterSwitch do
+        sendHeartbeat()  -- Send immediately first, then every 5 seconds
+        wait_precise(5)  -- Send heartbeat every 5 seconds (backend timeout is 10s)
+    end
+end)
+
+local function StartATMGrind()
+
+    -- Wait for character to be fully loaded
+    repeat wait_precise(1) until PLAYER.Character
+    repeat wait_precise(1) until isCharacterLoaded(PLAYER)
+    local character = PLAYER.Character
+    local humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+
+    -- Position feetPlatform under spawn
+    feetPlatform.Position = humanoidRootPart.Position + Vector3.new(0, -3, 0)
+
+    -- Farm loop for this life
+    while Farm.MasterSwitch do
+        -- Check if player is arrested and handle it
+        if isArrested() then
+--             print("[MAIN LOOP] Arrest detected! Starting unarrest...")
+            Farm.Functions.UpdateStatus("Arrested - Escaping...")
+            Farm.Functions.Unarrest(character)
+            wait_precise(1)
+        end
+
+        -- Check if player has mask, if not equip it (but only if not arrested)
+        if not hasMask() and not isArrested() then
+--             print("[MAIN LOOP] Mask not equipped, equipping...")
+            Farm.Functions.UpdateStatus("Buying Mask...")
+            Farm.Functions.EquipMask(character)
+            wait_precise(1)
+        end
+
+        local targetAtm, atmIndex = Farm.Functions.FindNextAtm()
+
+        if targetAtm then
+            Farm.Functions.UpdateStatus("Farming ATM #"..atmIndex)
+
+            -- Farm the ATM with punches
+            Farm.Functions.PunchTarget(targetAtm, atmIndex)
+
+            -- Update ATM counter
+            Farm.Functions.UpdateATMsBroken()
+
+            -- Collect any cash lying around after ATM break
+            Farm.Functions.UpdateStatus("Collecting Cash...")
+            Farm.Functions.CollectCash()
+        else
+            Farm.Functions.UpdateStatus("Farming Shoes...")
+            Farm.Functions.FarmShoeJob(character)
+        end
+
+        wait_precise(1)
+    end
+
+end
+
+-- Start when player is loaded
+if PLAYER.Character then
+    StartATMGrind()
+end
+
+-- Restart on respawn
+PLAYER.CharacterAdded:Connect(function()
+    StartATMGrind()
+end)
