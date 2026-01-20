@@ -1299,8 +1299,8 @@ function Farm.Functions.CollectCash()
             local distance = (v.Parent.Position - humanoidRootPart.Position).magnitude
             if distance <= 18 then
                 repeat
-                    task.wait()
                     fireclickdetector(v)
+                    wait_precise(0.2) -- Added a delay after clicking each cash item
                 until not v or not v.Parent or not v.Parent.Parent
             end
         end
@@ -1805,7 +1805,7 @@ local function StartATMGrind()
             Farm.Functions.FarmShoeJob(character)
         end
 
-        wait_precise(1)
+        wait_precise(2.5)
     end
 
 end
